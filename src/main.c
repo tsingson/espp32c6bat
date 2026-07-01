@@ -11,9 +11,10 @@
 #include "driver/gpio.h"
 #include "driver/uart_vfs.h"
 
-static const char *TAG = "BAT_ULTIMATE_C6";
+static const char *TAG = "BAT_LED_DIAG";
 
 // ================= 【硬件与算法高度定制参数】 =================
+#define BOARD_LED_PIN         GPIO_NUM_15         // Beetle C6 板载 LED 固定在 GPIO15
 #define INTERCEPT_BUTTON_PIN  GPIO_NUM_9          // Beetle C6 板载 BOOT 按键固定在 GPIO9
 #define BAT_ADC_CHANNEL       ADC_CHANNEL_2
 #define ADC_ATTEN             ADC_ATTEN_DB_12     // 适配 ESP-IDF v5.3 标准衰减
@@ -32,49 +33,91 @@ static const char *TAG = "BAT_ULTIMATE_C6";
 // ================= 【RTC 慢速内存数据保持区】 =================
 static RTC_DATA_ATTR uint32_t s_wakeup_count = 0;
 static RTC_DATA_ATTR float    s_filtered_voltage = -1.0f;
-static RTC_DATA_ATTR bool     enable_deep_sleep = true;
+static RTC_DATA_ATTR bool     enable_deep_sleep = false;
 static RTC_DATA_ATTR uint32_t times_deep_sleep = 0;
 
 static adc_cali_handle_t cali_handle = NULL;
 static bool do_calibration = false;
 
-// 1. 物理按键强行拦截扫描
-static void check_hardware_button_intercept(void) {
-    gpio_config_t io_conf = {
+// 1. 初始化 GPIO 引脚
+static void init_gpio_peripherals(void) {
+    // 配置 BOOT 按键 (GPIO9)
+    gpio_config_t btn_conf = {
         .pin_bit_mask = (1ULL << INTERCEPT_BUTTON_PIN),
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    gpio_config(&io_conf);
+    gpio_config(&btn_conf);
 
+    // 配置板载 LED (GPIO15)
+    gpio_config_t led_conf = {
+        .pin_bit_mask = (1ULL << BOARD_LED_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&led_conf);
+    gpio_set_level(BOARD_LED_PIN, 0); // 默认关闭
+}
+
+// 2. 物理按键拦截检查
+static void check_hardware_button_intercept(void) {
     esp_rom_delay_us(5000); // 5ms 硬件去抖动
-
     if (gpio_get_level(INTERCEPT_BUTTON_PIN) == 0) {
         enable_deep_sleep = false;
         ESP_LOGW(TAG, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
-        ESP_LOGW(TAG, "!!! 检测到 BOOT 按键（GPIO9）按下！已强制拦截深度睡眠 !!!");
+        ESP_LOGW(TAG, "!!! 检测到 BOOT 按键按下！已强制拦截深度睡眠 !!!");
         ESP_LOGW(TAG, "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+
+        // 拦截成功后，LED 常亮 1 秒作为视觉确认
+        gpio_set_level(BOARD_LED_PIN, 1);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        gpio_set_level(BOARD_LED_PIN, 0);
     }
 }
 
-// 2. 【彻底修复点】：安全无内存越界风险的串口非阻塞字节检查
+// 3. 【全新升级】：LED 盲闪电压汇报函数
+static void blink_battery_status(float voltage) {
+    int blink_count = 0;
+    uint32_t blink_speed_ms = 150; // 标准快闪间隔
+
+    if (voltage >= 4.0f) {
+        blink_count = 4; // 满电区间 -> 闪4下
+    } else if (voltage >= 3.7f) {
+        blink_count = 3; // 正常区间 -> 闪3下
+    } else if (voltage >= 3.4f) {
+        blink_count = 2; // 低电量 -> 闪2下
+    } else {
+        blink_count = 8; // 极度危险临界状态 -> 连闪8下暴躁警告
+        blink_speed_ms = 70; // 极速闪烁
+    }
+
+    ESP_LOGI(TAG, ">>> [LED 盲闪诊断] 电池电压为 %.3fV，LED 将闪烁 %d 下汇报状态...", voltage, blink_count);
+
+    for (int i = 0; i < blink_count; i++) {
+        gpio_set_level(BOARD_LED_PIN, 1);
+        vTaskDelay(pdMS_TO_TICKS(blink_speed_ms));
+        gpio_set_level(BOARD_LED_PIN, 0);
+        vTaskDelay(pdMS_TO_TICKS(blink_speed_ms));
+    }
+}
+
+// 4. 串口非阻塞接收轮询
 static bool check_stay_awake_command(uint32_t timeout_ms) {
-    uint8_t rx_buffer[8]; // 使用正规的局部数组缓冲区替代危险的单字节单成员变量
+    uint8_t rx_buffer[16];
     uint32_t elapsed = 0;
     const uint32_t interval_ms = 50;
 
     ESP_LOGI(TAG, ">>> [清醒窗口] 您有 %lu 毫秒的时间在串口输入 's' 阻止深睡...", timeout_ms);
 
     while (elapsed < timeout_ms) {
-        // 设置极短的阻塞等待时间（50ms），确保轮询总时间精准
         int len = uart_read_bytes(CONFIG_ESP_CONSOLE_UART_NUM, rx_buffer, sizeof(rx_buffer) - 1, pdMS_TO_TICKS(interval_ms));
         if (len > 0) {
             for (int i = 0; i < len; i++) {
-                if (rx_buffer[i] == 's' || rx_buffer[i] == 'S') {
-                    return true; // 捕获成功，安全退出
-                }
+                if (rx_buffer[i] == 's' || rx_buffer[i] == 'S') return true;
             }
         }
         elapsed += interval_ms;
@@ -82,7 +125,7 @@ static bool check_stay_awake_command(uint32_t timeout_ms) {
     return false;
 }
 
-// ADC 配置初始化与去初始化
+// ADC 原生配置
 static void init_battery_adc(adc_oneshot_unit_handle_t *unit_handle) {
     adc_oneshot_unit_init_cfg_t init_config = { .unit_id = ADC_UNIT_1, .clk_src = 0 };
     if (adc_oneshot_new_unit(&init_config, unit_handle) != ESP_OK) return;
@@ -108,38 +151,26 @@ void app_main(void) {
     s_wakeup_count++;
     esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
 
-    // 显式拉起本地控制台 UART 驱动以供清醒窗口捕获输入
-    uart_config_t uart_config = {
-        .baud_rate = 115200,
-        .data_bits = UART_DATA_8_BITS,
-        .parity = UART_PARITY_DISABLE,
-        .stop_bits = UART_STOP_BITS_1,
-        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE
-    };
+    // 配置通用控制台 UART0
+    uart_config_t uart_config = { .baud_rate = 115200, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1, .flow_ctrl = UART_HW_FLOWCTRL_DISABLE };
     uart_param_config(CONFIG_ESP_CONSOLE_UART_NUM, &uart_config);
     uart_driver_install(CONFIG_ESP_CONSOLE_UART_NUM, 256, 0, 0, NULL, 0);
 
-    // 严密的冷启动校对判定
+    // 初始化 GPIO 外设（按键与 LED）
+    init_gpio_peripherals();
+
     if (wakeup_reason != ESP_SLEEP_WAKEUP_TIMER) {
         s_wakeup_count = 1;
         times_deep_sleep = 0;
         s_filtered_voltage = -1.0f;
         enable_deep_sleep = true;
-        ESP_LOGI(TAG, "冷启动。状态寄存器已恢复标称默认值。");
+        ESP_LOGI(TAG, "冷启动。状态寄存器已恢复默认标称。");
     }
 
-    // 第一检测点：物理按键拦截检查
+    // 第一步：按键拦截检查
     check_hardware_button_intercept();
 
-    // 第二检测点：串口清醒时间窗口审查
-    if (enable_deep_sleep) {
-        if (check_stay_awake_command(GRACE_PERIOD_MS)) {
-            enable_deep_sleep = false;
-            ESP_LOGW(TAG, "!!! 深睡已被串口指令成功拦截 !!!");
-        }
-    }
-
-    // 三代高稳定性电量采集段（16次过采样，平滑长周期读数）
+    // 第二步：采集电池电量（提前采集，以便在清醒窗口内用 LED 汇报电量）
     adc_oneshot_unit_handle_t adc_unit_handle = NULL;
     init_battery_adc(&adc_unit_handle);
     if (adc_unit_handle != NULL) {
@@ -148,19 +179,14 @@ void app_main(void) {
         const int sample_cnt = 16;
         for (int i = 0; i < sample_cnt; i++) {
             int raw = 0;
-            if (adc_oneshot_read(adc_unit_handle, BAT_ADC_CHANNEL, &raw) == ESP_OK) {
-                adc_raw_accum += raw;
-            } else {
-                i--;
-            }
+            if (adc_oneshot_read(adc_unit_handle, BAT_ADC_CHANNEL, &raw) == ESP_OK) adc_raw_accum += raw;
+            else i--;
             esp_rom_delay_us(50);
         }
         int adc_raw_avg = adc_raw_accum / sample_cnt;
         int voltage_mv = 0;
         if (do_calibration) {
-            if (adc_cali_raw_to_voltage(cali_handle, adc_raw_avg, &voltage_mv) != ESP_OK) {
-                voltage_mv = (adc_raw_avg * 3300) / 4095;
-            }
+            if (adc_cali_raw_to_voltage(cali_handle, adc_raw_avg, &voltage_mv) != ESP_OK) voltage_mv = (adc_raw_avg * 3300) / 4095;
         } else {
             voltage_mv = (adc_raw_avg * 3300) / 4095;
         }
@@ -168,7 +194,6 @@ void app_main(void) {
 
         float current_voltage = (((float)voltage_mv / 1000.0f) * VOLTAGE_DIVIDER) + HIGH_IMPEDANCE_OFFSET;
 
-        // 跨越 2 分钟长周期的一阶滑动低通滤波算法保护
         if (s_filtered_voltage < 0.0f) {
             s_filtered_voltage = current_voltage;
         } else {
@@ -184,26 +209,41 @@ void app_main(void) {
 
         deinit_battery_adc(adc_unit_handle);
 
+        // 【执行盲闪】：在进入串口等待前，先用 LED 告诉主人电量
+        blink_battery_status(s_filtered_voltage);
+
+        // 极限硬防护死锁
         if (s_filtered_voltage <= BAT_SHUTDOWN_THRESH && wakeup_reason == ESP_SLEEP_WAKEUP_TIMER) {
-            // 达到 3.0V 硬件隔离红线，不给任何清醒状态直接物理锁死，杜绝长周期微放电损坏锂电芯
-            ESP_LOGE(TAG, "电量过低，启动电池硬件隔离保护机制，强行锁死睡眠。");
+            ESP_LOGE(TAG, "电量过低，锁定无限深度睡眠。");
             uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
             esp_deep_sleep_start();
         }
     }
 
-    // 状态提交与深睡激活
+    // 第三步：串口清醒窗口审查（在闪烁后执行，剩余时间提供给串口捕获）
+    if (enable_deep_sleep) {
+        if (check_stay_awake_command(GRACE_PERIOD_MS)) {
+            enable_deep_sleep = false;
+            ESP_LOGW(TAG, "!!! 深睡已被串口指令拦截 !!!");
+        }
+    }
+
+    // 第四步：最终执行门限评估
     if (enable_deep_sleep) {
         times_deep_sleep++;
-        ESP_LOGI(TAG, "即将进入第 #%lu 次深睡休眠，2 分钟后自动唤醒...", times_deep_sleep);
+        ESP_LOGI(TAG, "配置下一次定时器休眠。即将进入深睡...");
 
         esp_sleep_enable_timer_wakeup(DEEP_SLEEP_TIME_SEC * 1000000ULL);
         uart_wait_tx_idle_polling(CONFIG_ESP_CONSOLE_UART_NUM);
         esp_deep_sleep_start();
     } else {
-        ESP_LOGW(TAG, "【后门长效开启】深睡已被完全挂起。设备转入不间断工作流...");
+        ESP_LOGW(TAG, "【系统后门常开状态】...");
         while (1) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            // 在常开调试状态下，让 LED 每隔 5 秒慢闪 1 次代表处于常开调试模式，防止您忘记拔掉电池
+            gpio_set_level(BOARD_LED_PIN, 1);
+            vTaskDelay(pdMS_TO_TICKS(100));
+            gpio_set_level(BOARD_LED_PIN, 0);
+            vTaskDelay(pdMS_TO_TICKS(4900));
         }
     }
 }
